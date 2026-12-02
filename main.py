@@ -10,6 +10,9 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from telegram import Bot
 
+# The span holding the jackpot amount, e.g. "$10,000,000"
+JACKPOT_XPATH = "//*[@id='draw_info_lottery_jackpot_lbl']//span[contains(text(), '$')]"
+
 
 def get_toto_jackpot():
     options = webdriver.ChromeOptions()
@@ -30,63 +33,71 @@ def get_toto_jackpot():
     # options.add_argument("--remote-debugging-port=9222")
 
     chrome = webdriver.Chrome(options=options, service=service)
-    chrome.get("https://online.singaporepools.com/en/lottery")
 
-    # Wait for the main content to load
     try:
-        jackpot_div = WebDriverWait(chrome, 60).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "div.slab.slab--jackpot"))
+        chrome.get("https://online.singaporepools.com/lottery/toto")
+
+        # Wait for the jackpot amount span (e.g. "$10,000,000") to render
+        jackpot_span = WebDriverWait(chrome, 60).until(
+            EC.visibility_of_element_located((By.XPATH, JACKPOT_XPATH))
         )
-        jackpot_amount = jackpot_div.find_element(
-            By.CSS_SELECTOR, "span.slab__text--highlight"
-        ).text
+        jackpot_amount = jackpot_span.text
 
         numbers = re.findall(r"\d+", jackpot_amount)
         result = "".join(numbers)  # Join the extracted numbers
         return int(result)
     except Exception as e:
-        print(f"Error: {e}")
+        print(f"Error scraping jackpot: {e!r}")
+        try:
+            print(f"Page title: {chrome.title}")
+            print(f"Page source (first 3000 chars):\n{chrome.page_source[:3000]}")
+        except Exception as dump_error:
+            print(f"Could not dump page: {dump_error}")
+        raise
+    finally:
+        chrome.quit()
 
-    chrome.quit()
 
-
-async def send_notification(prize):
+async def send_notification(message, prize=None):
     """
-    Sends a notification via Telegram to all configured chat IDs if the prize exceeds the threshold.
+    Sends a message via Telegram to all configured chat IDs.
+    If prize is given, the message is only sent when prize >= PRIZE_THRESHOLD.
     Supports multiple chat IDs separated by commas in the CHAT_ID environment variable.
     """
     try:
-        if prize >= int(os.environ["PRIZE_THRESHOLD"]):
-            message = f"The upcoming TOTO prize is SGD {prize:,}! Don't miss out!"
-            bot = Bot(token=os.environ["BOT_TOKEN"])
+        if prize is not None and prize < int(os.environ["PRIZE_THRESHOLD"]):
+            print(f"Prize SGD {prize:,} below threshold, skipping notification")
+            return
 
-            # Parse chat IDs from environment variable (supports comma-separated list)
-            chat_ids_str = os.environ["CHAT_ID"]
-            chat_ids = [chat_id.strip() for chat_id in chat_ids_str.split(",")]
+        bot = Bot(token=os.environ["BOT_TOKEN"])
 
-            # Track success and failures
-            successful_sends = []
-            failed_sends = []
+        # Parse chat IDs from environment variable (supports comma-separated list)
+        chat_ids_str = os.environ["CHAT_ID"]
+        chat_ids = [chat_id.strip() for chat_id in chat_ids_str.split(",")]
 
-            # Send to each chat ID independently
-            for chat_id in chat_ids:
-                try:
-                    await bot.send_message(chat_id=chat_id, text=message)
-                    successful_sends.append(chat_id)
-                    print(f"Message sent successfully to chat ID: {chat_id}")
-                except Exception as chat_error:
-                    failed_sends.append(chat_id)
-                    print(f"Error sending message to chat ID {chat_id}: {chat_error}")
+        # Track success and failures
+        successful_sends = []
+        failed_sends = []
 
-            # Summary logging
-            if successful_sends:
-                print(
-                    f"Successfully sent to {len(successful_sends)} chat(s): {', '.join(successful_sends)}"
-                )
-            if failed_sends:
-                print(
-                    f"Failed to send to {len(failed_sends)} chat(s): {', '.join(failed_sends)}"
-                )
+        # Send to each chat ID independently
+        for chat_id in chat_ids:
+            try:
+                await bot.send_message(chat_id=chat_id, text=message)
+                successful_sends.append(chat_id)
+                print(f"Message sent successfully to chat ID: {chat_id}")
+            except Exception as chat_error:
+                failed_sends.append(chat_id)
+                print(f"Error sending message to chat ID {chat_id}: {chat_error}")
+
+        # Summary logging
+        if successful_sends:
+            print(
+                f"Successfully sent to {len(successful_sends)} chat(s): {', '.join(successful_sends)}"
+            )
+        if failed_sends:
+            print(
+                f"Failed to send to {len(failed_sends)} chat(s): {', '.join(failed_sends)}"
+            )
 
     except Exception as e:
         print(f"Error sending message: {e}")
@@ -115,7 +126,8 @@ def handler(event=None, context=None):
         print(f"Jackpot prize found: SGD {prize:,}")
 
         # Run the notification in an async loop
-        asyncio.run(send_notification(prize))
+        message = f"The upcoming TOTO prize is SGD {prize:,}! Don't miss out!"
+        asyncio.run(send_notification(message, prize=prize))
 
         return {
             "statusCode": 200,
@@ -123,6 +135,14 @@ def handler(event=None, context=None):
         }
     except Exception as e:
         print(f"Error in Lambda function: {e}")
+
+        # Alert all chats so failures don't go unnoticed (no prize => no threshold check)
+        try:
+            alert = f"⚠️ TOTO notifier failed: {type(e).__name__}: {str(e)[:500]}"
+            asyncio.run(send_notification(alert))
+        except Exception as alert_error:
+            print(f"Error sending failure alert: {alert_error}")
+
         return {"statusCode": 500, "body": json.dumps({"error": str(e)})}
 
 
